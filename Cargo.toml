@@ -1,0 +1,21 @@
+[package]
+name = "lha-archive"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JidouGhost-TL/lha-archive-rs"
+description = "Pure-Rust, dependency-free LHA/LZH archive parser and extractor supporting Levels 0-3, extended headers, CRC-16/ARC, -lh0-, -lh1-, -lh4-, and -lh5-"
+keywords = ["lha", "lzh", "archive", "compression", "decompression"]
+categories = ["compression", "encoding", "parser-implementations"]
+include = [
+    "src/**",
+    "tests/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[dependencies]
