@@ -54,10 +54,16 @@ fn decode_path_bytes(raw: &[u8]) -> String {
         .collect()
 }
 
-/// Sanitize an archive entry path so it is strictly relative and cannot escape a target directory.
+/// Normalize an archive entry path into a relative, `/`-separated display path.
 ///
-/// Backslashes are normalized to `/`, leading slashes are stripped, and `.` / `..` segments
+/// Backslashes (`\`) are converted to `/`, and empty, `.`, and `..` path components
 /// are removed.
+///
+/// **Note:** This performs lexical path normalization only and does not constitute a
+/// complete filesystem security boundary. Callers writing extracted files to disk remain
+/// responsible for validating destination paths (for example, OS-reserved names, symlinks,
+/// duplicate or case-colliding names, and character-encoding conversion via
+/// [`Entry::raw_name`] / [`Entry::raw_dir`]).
 ///
 /// # Example
 ///
@@ -74,18 +80,22 @@ pub fn sanitize_entry_path(path: &str) -> String {
     parts.join("/")
 }
 
-fn combine_dir_and_name(dir: Option<String>, name: String) -> String {
+fn combine_dir_and_name(dir: Option<&[u8]>, name: &[u8]) -> String {
+    let decoded_name = decode_path_bytes(name);
     let full = match dir {
-        Some(d) if !d.is_empty() => format!("{}/{}", d.trim_end_matches('/'), name),
-        _ => name,
+        Some(d) if !d.is_empty() => {
+            let decoded_dir = decode_path_bytes(d);
+            format!("{}/{}", decoded_dir.trim_end_matches('/'), decoded_name)
+        }
+        _ => decoded_name,
     };
     sanitize_entry_path(&full)
 }
 
 #[derive(Default)]
 struct ExtendedFields {
-    filename: Option<String>,
-    directory: Option<String>,
+    raw_filename: Option<Vec<u8>>,
+    raw_directory: Option<Vec<u8>>,
     unix_mtime: Option<u32>,
     windows_created: Option<u64>,
     windows_modified: Option<u64>,
@@ -105,13 +115,13 @@ fn apply_extended_header(
             let expected = u16::from_le_bytes([payload[0], payload[1]]);
             fields.header_crc = Some((expected, payload_offset));
         }
-        // Filename
+        // Filename (preserve raw bytes for caller-controlled encoding)
         0x01 => {
-            fields.filename = Some(decode_path_bytes(payload));
+            fields.raw_filename = Some(payload.to_vec());
         }
-        // Directory name
+        // Directory name (preserve raw bytes for caller-controlled encoding)
         0x02 => {
-            fields.directory = Some(decode_path_bytes(payload));
+            fields.raw_directory = Some(payload.to_vec());
         }
         // Windows FILETIME timestamps (creation, last modification, last access)
         0x41 if payload.len() >= 24 => {
@@ -228,7 +238,8 @@ fn parse_level0(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
             "Level 0 filename exceeds header_size".to_string(),
         ));
     }
-    let raw_name = decode_path_bytes(&data[pos + 22..name_end]);
+    let raw_name = data[pos + 22..name_end].to_vec();
+    let decoded_name = decode_path_bytes(&raw_name);
     let crc16 = if name_end + 2 <= header_end {
         Some(read_u16_le(data, name_end)?)
     } else {
@@ -245,7 +256,9 @@ fn parse_level0(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
 
     Ok((
         Entry {
-            path: sanitize_entry_path(&raw_name),
+            path: sanitize_entry_path(&decoded_name),
+            raw_name,
+            raw_dir: None,
             method,
             header_level: 0,
             compressed_size,
@@ -300,7 +313,7 @@ fn parse_level1(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
             "Level 1 filename/CRC/OS/ext_size exceeds base header".to_string(),
         ));
     }
-    let base_filename = decode_path_bytes(&data[pos + 22..name_end]);
+    let base_raw_name = data[pos + 22..name_end].to_vec();
     let crc16 = read_u16_le(data, name_end)?;
     let os_id = data[name_end + 2];
     let mut next_ext = usize::from(read_u16_le(data, base_end - 2)?);
@@ -346,10 +359,13 @@ fn parse_level1(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
         return Err(Error::Truncated);
     }
 
-    let filename = ext.filename.unwrap_or(base_filename);
+    let raw_name = ext.raw_filename.unwrap_or(base_raw_name);
+    let path = combine_dir_and_name(ext.raw_directory.as_deref(), &raw_name);
     Ok((
         Entry {
-            path: combine_dir_and_name(ext.directory, filename),
+            path,
+            raw_name,
+            raw_dir: ext.raw_directory,
             method,
             header_level: 1,
             compressed_size,
@@ -425,9 +441,13 @@ fn parse_level2(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
         return Err(Error::Truncated);
     }
 
+    let raw_name = ext.raw_filename.unwrap_or_default();
+    let path = combine_dir_and_name(ext.raw_directory.as_deref(), &raw_name);
     Ok((
         Entry {
-            path: combine_dir_and_name(ext.directory, ext.filename.unwrap_or_default()),
+            path,
+            raw_name,
+            raw_dir: ext.raw_directory,
             method,
             header_level: 2,
             compressed_size,
@@ -509,9 +529,13 @@ fn parse_level3(data: &[u8], pos: usize) -> Result<(Entry, usize), Error> {
         return Err(Error::Truncated);
     }
 
+    let raw_name = ext.raw_filename.unwrap_or_default();
+    let path = combine_dir_and_name(ext.raw_directory.as_deref(), &raw_name);
     Ok((
         Entry {
-            path: combine_dir_and_name(ext.directory, ext.filename.unwrap_or_default()),
+            path,
+            raw_name,
+            raw_dir: ext.raw_directory,
             method,
             header_level: 3,
             compressed_size,

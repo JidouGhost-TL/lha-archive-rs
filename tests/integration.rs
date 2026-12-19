@@ -1,6 +1,6 @@
 use lha_archive::{
-    crc16_arc, decompress_lh1, decompress_lh4, decompress_lh5, sanitize_entry_path, Archive, Error,
-    Limits, Method,
+    crc16_arc, decompress_lh1, decompress_lh4, decompress_lh5, sanitize_entry_path, Archive,
+    DecodePolicy, Decoder, Error, Limits, Method,
 };
 
 struct BitWriter {
@@ -643,4 +643,172 @@ fn sanitizes_traversal_paths() {
         "etc/passwd".to_string()
     );
     assert_eq!(sanitize_entry_path("./a/./b/../c.txt"), "a/b/c.txt");
+}
+
+#[test]
+fn streams_multi_block_payload_larger_than_window_with_reusable_decoder() {
+    // 40 KiB payload exercises multiple 16 KiB -lh5- blocks, 8 KiB ring-window wraparound,
+    // 4 KiB output-buffer flushes, and incremental CRC-16/ARC verification.
+    let mut big_payload = Vec::with_capacity(40_000);
+    for i in 0..40_000usize {
+        big_payload.push(((i * 73 + (i >> 4)) & 0xFF) as u8);
+    }
+    let c5 = encode_lh_static_literals(&big_payload);
+    let c4 = encode_lh_static_literals(&big_payload[..12_000]);
+    let c1 = encode_lh1_literals(&big_payload[..4_096]);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&build_level2_member(
+        Some(b"stream"),
+        "big.lh5",
+        b"-lh5-",
+        &big_payload,
+        &c5,
+        1_700_000_000,
+        true,
+        None,
+    ));
+    bytes.extend_from_slice(&build_level1_member(
+        b"stream",
+        "med.lh4",
+        b"-lh4-",
+        &big_payload[..12_000],
+        &c4,
+        None,
+    ));
+    bytes.extend_from_slice(&build_level0_member(
+        "small.lh1",
+        b"-lh1-",
+        &big_payload[..4_096],
+        &c1,
+        0,
+    ));
+    bytes.push(0x00);
+
+    let archive = Archive::parse(&bytes).unwrap();
+    let mut decoder = Decoder::new();
+
+    let mut out5 = Vec::new();
+    assert_eq!(
+        decoder.extract_to(&archive, 0, &mut out5).unwrap(),
+        big_payload.len() as u64
+    );
+    assert_eq!(out5, big_payload);
+
+    let mut out4 = Vec::new();
+    assert_eq!(
+        decoder.extract_to(&archive, 1, &mut out4).unwrap(),
+        12_000u64
+    );
+    assert_eq!(out4, &big_payload[..12_000]);
+
+    let mut out1 = Vec::new();
+    assert_eq!(archive.extract_to(2, &mut out1).unwrap(), 4_096u64);
+    assert_eq!(out1, &big_payload[..4_096]);
+
+    // extract_by_index convenience wrapper
+    assert_eq!(archive.extract_by_index(2).unwrap(), &big_payload[..4_096]);
+
+    // Out-of-bounds index returns EntryOutOfBounds
+    assert_eq!(
+        archive.extract_to(99, &mut Vec::new()),
+        Err(Error::EntryOutOfBounds { index: 99, len: 3 })
+    );
+}
+
+#[test]
+fn streaming_propagates_sink_io_errors() {
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "simulated disk full",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let payload = b"streaming sink io error test";
+    let mut bytes = build_level0_member("io.bin", b"-lh0-", payload, payload, 0);
+    bytes.push(0x00);
+
+    let archive = Archive::parse(&bytes).unwrap();
+    let err = archive.extract_to(0, &mut FailingWriter).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Io {
+            kind: std::io::ErrorKind::WriteZero,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn preserves_raw_non_ascii_filename_and_directory_bytes() {
+    // Shift-JIS bytes for "あ.txt" (0x82, 0xA0, ".txt") in raw Level 0 and Level 2 headers.
+    let sjis_name: &[u8] = &[0x82, 0xA0, b'.', b't', b'x', b't'];
+    let sjis_dir: &[u8] = &[0x82, 0xA2, 0xFF, b's', b'u', b'b'];
+    let payload = b"shift-jis member";
+    let crc = crc16_arc(payload);
+
+    // Build Level 2 member with raw non-ASCII dir (0x02) and filename (0x01)
+    let ext_headers: Vec<(u8, Vec<u8>)> =
+        vec![(0x01, sjis_name.to_vec()), (0x02, sjis_dir.to_vec())];
+    let sizes: Vec<u16> = ext_headers
+        .iter()
+        .map(|(_, p)| (1 + p.len() + 2) as u16)
+        .collect();
+    let mut ext_bytes = Vec::new();
+    for (idx, (ty, p)) in ext_headers.iter().enumerate() {
+        ext_bytes.push(*ty);
+        ext_bytes.extend_from_slice(p);
+        let next_sz = sizes.get(idx + 1).copied().unwrap_or(0);
+        ext_bytes.extend_from_slice(&next_sz.to_le_bytes());
+    }
+    let total_hdr_size = (26 + ext_bytes.len()) as u16;
+    let first_ext = sizes[0];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&total_hdr_size.to_le_bytes());
+    bytes.extend_from_slice(b"-lh0-");
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.push(0x00);
+    bytes.push(0x02);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.push(b'M');
+    bytes.extend_from_slice(&first_ext.to_le_bytes());
+    bytes.extend_from_slice(&ext_bytes);
+    bytes.extend_from_slice(payload);
+    bytes.push(0x00);
+
+    let archive = Archive::parse(&bytes).unwrap();
+    let entry = &archive.entries()[0];
+    assert_eq!(entry.path(), "__/sub/__.txt");
+    assert_eq!(entry.raw_name(), sjis_name);
+    assert_eq!(entry.raw_dir(), Some(sjis_dir));
+    assert_eq!(entry.raw_path_bytes(), [sjis_dir, b"/", sjis_name].concat());
+}
+
+#[test]
+fn decode_policy_strict_vs_compatible_for_padded_stored_member() {
+    let orig = b"exact payload";
+    let mut padded_payload = orig.to_vec();
+    padded_payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+    let mut bytes = build_level0_member("padded.bin", b"-lh0-", orig, &padded_payload, 0);
+    bytes.push(0x00);
+
+    let strict_archive = Archive::parse(&bytes).unwrap();
+    assert_eq!(strict_archive.decode_policy(), DecodePolicy::Strict);
+    assert!(matches!(
+        strict_archive.extract_by_index(0),
+        Err(Error::InvalidStream(_))
+    ));
+
+    let compat_archive = strict_archive.with_decode_policy(DecodePolicy::Compatible);
+    assert_eq!(compat_archive.extract_by_index(0).unwrap(), orig);
 }

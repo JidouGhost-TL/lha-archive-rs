@@ -7,11 +7,14 @@
 //!   forming a 12-bit LZSS back-reference distance (`0..4096`)
 //! - 4 KiB sliding window initialized with `0x20` (ASCII space) bytes
 
-use crate::Error;
+use std::io::Write;
+
+use crate::crc16::Crc16Hasher;
+use crate::window::RingWindow;
+use crate::{DecodePolicy, Error};
 
 /// Sliding window size (4 KiB).
 const WINDOW_SIZE: usize = 4096;
-const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 
 /// Minimum and maximum LZSS match lengths.
 const THRESHOLD: usize = 3;
@@ -26,8 +29,8 @@ const ROOT: usize = TREE_NODES - 1; // 626
 /// Frequency threshold triggering tree reconstruction.
 const MAX_FREQ: u16 = 0x8000;
 
-/// Maximum zero-padding bytes allowed past end-of-input before reporting truncation.
-const MAX_EOF_PAD_BYTES: usize = 8;
+/// Maximum zero-padding bytes allowed past end-of-input in `DecodePolicy::Compatible`.
+const MAX_EOF_PAD_BYTES: u64 = 8;
 
 /// Canonical code-length distribution for the 64 upper-6-bit position symbols.
 const POS_LENGTH_COUNTS: [(u8, usize); 6] = [
@@ -39,89 +42,114 @@ const POS_LENGTH_COUNTS: [(u8, usize); 6] = [
     (8, 16), // symbols 48..=63
 ];
 
-fn build_pos_tables() -> ([u8; 256], [u8; 256]) {
+const fn build_pos_tables() -> ([u8; 256], [u8; 256]) {
     let mut d_code = [0u8; 256];
     let mut d_len = [0u8; 256];
     let mut sym = 0u8;
     let mut idx = 0usize;
-    for &(bits, count) in &POS_LENGTH_COUNTS {
+    let mut group = 0usize;
+    while group < POS_LENGTH_COUNTS.len() {
+        let (bits, count) = POS_LENGTH_COUNTS[group];
         let repeat = 1usize << (8 - bits);
-        for _ in 0..count {
-            for _ in 0..repeat {
+        let mut c = 0usize;
+        while c < count {
+            let mut r = 0usize;
+            while r < repeat {
                 d_code[idx] = sym;
                 d_len[idx] = bits;
                 idx += 1;
+                r += 1;
             }
             sym = sym.wrapping_add(1);
+            c += 1;
         }
+        group += 1;
     }
     (d_code, d_len)
 }
+
+const POS_TABLES: ([u8; 256], [u8; 256]) = build_pos_tables();
 
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
     bit_buf: u32,
     bit_count: u8,
-    eof_pad_bytes: usize,
+    bits_consumed: u64,
+    max_consumable_bits: u64,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a [u8], policy: DecodePolicy) -> Self {
+        let total_bits = (data.len() as u64).saturating_mul(8);
+        let pad_bits = match policy {
+            DecodePolicy::Strict => 0,
+            DecodePolicy::Compatible => MAX_EOF_PAD_BYTES * 8,
+        };
         Self {
             data,
             pos: 0,
             bit_buf: 0,
             bit_count: 0,
-            eof_pad_bytes: 0,
+            bits_consumed: 0,
+            max_consumable_bits: total_bits.saturating_add(pad_bits),
         }
     }
 
-    fn fill(&mut self, min_bits: u8) -> Result<(), Error> {
+    /// Fill speculative lookahead buffer with real bytes or zero padding.
+    #[inline]
+    fn fill(&mut self, min_bits: u8) {
         while self.bit_count < min_bits {
             let byte = if self.pos < self.data.len() {
                 let b = self.data[self.pos];
                 self.pos += 1;
                 b
             } else {
-                self.eof_pad_bytes += 1;
-                if self.eof_pad_bytes > MAX_EOF_PAD_BYTES {
-                    return Err(Error::Truncated);
-                }
                 0u8
             };
             self.bit_buf |= u32::from(byte) << (24 - self.bit_count);
             self.bit_count += 8;
         }
+    }
+
+    #[inline]
+    fn consume(&mut self, n: u8) -> Result<(), Error> {
+        self.bits_consumed += u64::from(n);
+        if self.bits_consumed > self.max_consumable_bits {
+            return Err(Error::Truncated);
+        }
+        self.bit_buf <<= n;
+        self.bit_count -= n;
         Ok(())
     }
 
+    #[inline]
     fn read_bit(&mut self) -> Result<usize, Error> {
-        self.fill(1)?;
+        self.fill(1);
         let bit = (self.bit_buf >> 31) as usize;
-        self.bit_buf <<= 1;
-        self.bit_count -= 1;
+        self.consume(1)?;
         Ok(bit)
     }
 
-    fn peek_u8(&mut self) -> Result<u8, Error> {
-        self.fill(8)?;
-        Ok((self.bit_buf >> 24) as u8)
+    #[inline]
+    fn peek_u8(&mut self) -> u8 {
+        self.fill(8);
+        (self.bit_buf >> 24) as u8
     }
 
-    fn skip_bits(&mut self, n: u8) {
-        self.bit_buf <<= n;
-        self.bit_count -= n;
+    #[inline]
+    fn skip_bits(&mut self, n: u8) -> Result<(), Error> {
+        self.consume(n)
     }
 
+    #[inline]
     fn read_bits(&mut self, n: u8) -> Result<u16, Error> {
         if n == 0 {
             return Ok(0);
         }
-        self.fill(n)?;
+        self.fill(n);
         let val = (self.bit_buf >> (32 - n)) as u16;
-        self.bit_buf <<= n;
-        self.bit_count -= n;
+        self.consume(n)?;
         Ok(val)
     }
 }
@@ -130,44 +158,47 @@ struct DynamicHuffman {
     /// Node frequencies; index `TREE_NODES` holds sentinel `0xFFFF`.
     freq: [u16; TREE_NODES + 1],
     /// Parent of each node `0..TREE_NODES`, and leaf node index for each symbol at `TREE_NODES + sym`.
-    prnt: [usize; TREE_NODES + N_CHAR],
+    prnt: [u16; TREE_NODES + N_CHAR],
     /// Left child for internal nodes (`< TREE_NODES`) or `TREE_NODES + sym` for leaf nodes.
-    son: [usize; TREE_NODES],
+    son: [u16; TREE_NODES],
 }
 
 impl DynamicHuffman {
     fn new() -> Self {
         let mut h = Self {
             freq: [0u16; TREE_NODES + 1],
-            prnt: [0usize; TREE_NODES + N_CHAR],
-            son: [0usize; TREE_NODES],
+            prnt: [0u16; TREE_NODES + N_CHAR],
+            son: [0u16; TREE_NODES],
         };
+        h.reset();
+        h
+    }
 
+    fn reset(&mut self) {
         for i in 0..N_CHAR {
-            h.freq[i] = 1;
-            h.son[i] = i + TREE_NODES;
-            h.prnt[i + TREE_NODES] = i;
+            self.freq[i] = 1;
+            self.son[i] = (i + TREE_NODES) as u16;
+            self.prnt[i + TREE_NODES] = i as u16;
         }
 
         let mut j = 0usize;
         for i in N_CHAR..TREE_NODES {
-            h.freq[i] = h.freq[j] + h.freq[j + 1];
-            h.son[i] = j;
-            h.prnt[j] = i;
-            h.prnt[j + 1] = i;
+            self.freq[i] = self.freq[j] + self.freq[j + 1];
+            self.son[i] = j as u16;
+            self.prnt[j] = i as u16;
+            self.prnt[j + 1] = i as u16;
             j += 2;
         }
 
-        h.freq[TREE_NODES] = 0xFFFF;
-        h.prnt[ROOT] = 0;
-        h
+        self.freq[TREE_NODES] = 0xFFFF;
+        self.prnt[ROOT] = 0;
     }
 
     fn reconst(&mut self) {
         // Collect leaf nodes in order into 0..N_CHAR with halved (rounded up) frequencies.
         let mut leaf_idx = 0usize;
         for i in 0..TREE_NODES {
-            if self.son[i] >= TREE_NODES {
+            if usize::from(self.son[i]) >= TREE_NODES {
                 self.freq[leaf_idx] = self.freq[i].div_ceil(2);
                 self.son[leaf_idx] = self.son[i];
                 leaf_idx += 1;
@@ -182,23 +213,21 @@ impl DynamicHuffman {
             while k > 0 && f < self.freq[k - 1] {
                 k -= 1;
             }
-            let mut m = j;
-            while m > k {
-                self.freq[m] = self.freq[m - 1];
-                self.son[m] = self.son[m - 1];
-                m -= 1;
+            if k < j {
+                self.freq.copy_within(k..j, k + 1);
+                self.son.copy_within(k..j, k + 1);
             }
             self.freq[k] = f;
-            self.son[k] = i;
+            self.son[k] = i as u16;
             i += 2;
         }
 
         // Reconnect parent pointers.
         for idx in 0..TREE_NODES {
-            let child = self.son[idx];
-            self.prnt[child] = idx;
+            let child = usize::from(self.son[idx]);
+            self.prnt[child] = idx as u16;
             if child < TREE_NODES {
-                self.prnt[child + 1] = idx;
+                self.prnt[child + 1] = idx as u16;
             }
         }
         self.prnt[ROOT] = 0;
@@ -208,7 +237,7 @@ impl DynamicHuffman {
         if self.freq[ROOT] == MAX_FREQ {
             self.reconst();
         }
-        let mut c = self.prnt[sym + TREE_NODES];
+        let mut c = usize::from(self.prnt[sym + TREE_NODES]);
         loop {
             self.freq[c] = self.freq[c].saturating_add(1);
             let k = self.freq[c];
@@ -221,24 +250,24 @@ impl DynamicHuffman {
                 self.freq[c] = self.freq[l];
                 self.freq[l] = k;
 
-                let i = self.son[c];
-                self.prnt[i] = l;
+                let i = usize::from(self.son[c]);
+                self.prnt[i] = l as u16;
                 if i < TREE_NODES {
-                    self.prnt[i + 1] = l;
+                    self.prnt[i + 1] = l as u16;
                 }
 
-                let j = self.son[l];
-                self.son[l] = i;
-                self.prnt[j] = c;
+                let j = usize::from(self.son[l]);
+                self.son[l] = i as u16;
+                self.prnt[j] = c as u16;
                 if j < TREE_NODES {
-                    self.prnt[j + 1] = c;
+                    self.prnt[j + 1] = c as u16;
                 }
-                self.son[c] = j;
+                self.son[c] = j as u16;
 
                 c = l;
             }
 
-            c = self.prnt[c];
+            c = usize::from(self.prnt[c]);
             if c == 0 {
                 break;
             }
@@ -246,11 +275,11 @@ impl DynamicHuffman {
     }
 
     fn decode_symbol(&mut self, bits: &mut BitReader<'_>) -> Result<usize, Error> {
-        let mut c = self.son[ROOT];
+        let mut c = usize::from(self.son[ROOT]);
         let mut depth = 0usize;
         while c < TREE_NODES {
             let bit = bits.read_bit()?;
-            c = self.son[c + bit];
+            c = usize::from(self.son[c + bit]);
             depth += 1;
             if depth > TREE_NODES {
                 return Err(Error::InvalidStream(
@@ -269,6 +298,84 @@ impl DynamicHuffman {
     }
 }
 
+/// Reusable scratch storage for `-lh1-` dynamic Huffman decompression.
+pub(crate) struct Lh1Workspace {
+    huff: DynamicHuffman,
+    window: RingWindow<WINDOW_SIZE>,
+}
+
+impl Lh1Workspace {
+    pub(crate) fn new() -> Self {
+        Self {
+            huff: DynamicHuffman::new(),
+            window: RingWindow::new(WINDOW_SIZE - MAX_MATCH),
+        }
+    }
+
+    pub(crate) fn decompress_to<W: Write>(
+        &mut self,
+        input: &[u8],
+        expected_size: usize,
+        max_output: usize,
+        policy: DecodePolicy,
+        sink: &mut W,
+        crc: &mut Crc16Hasher,
+    ) -> Result<u64, Error> {
+        if expected_size > max_output {
+            return Err(Error::LimitExceeded {
+                limit: "max_output_bytes",
+                actual: expected_size,
+                max: max_output,
+            });
+        }
+        if expected_size == 0 {
+            return Ok(0);
+        }
+        if input.is_empty() {
+            return Err(Error::Truncated);
+        }
+
+        let (d_code, d_len) = &POS_TABLES;
+        self.huff.reset();
+        self.window.reset(WINDOW_SIZE - MAX_MATCH);
+        let mut bits = BitReader::new(input, policy);
+        let expected_u64 = expected_size as u64;
+
+        while self.window.written() < expected_u64 {
+            let sym = self.huff.decode_symbol(&mut bits)?;
+            if sym < 256 {
+                self.window.push_literal(sym as u8, sink, crc)?;
+            } else {
+                let match_len = sym - 256 + THRESHOLD;
+                let peek = usize::from(bits.peek_u8());
+                let upper = usize::from(d_code[peek]);
+                bits.skip_bits(d_len[peek])?;
+                let lower = usize::from(bits.read_bits(6)?);
+                let distance = ((upper << 6) | lower) + 1;
+
+                let remaining = (expected_u64 - self.window.written()) as usize;
+                let copy_len = if match_len > remaining {
+                    match policy {
+                        DecodePolicy::Strict => {
+                            return Err(Error::InvalidStream(
+                                "LZSS match extends past declared original_size".to_string(),
+                            ));
+                        }
+                        DecodePolicy::Compatible => remaining,
+                    }
+                } else {
+                    match_len
+                };
+
+                self.window.push_match(distance, copy_len, sink, crc)?;
+            }
+        }
+
+        self.window.flush(sink, crc)?;
+        Ok(self.window.written())
+    }
+}
+
 /// Decompress a raw `-lh1-` compressed byte stream into `expected_size` bytes,
 /// enforcing `max_output` as an upper bound.
 pub fn decompress_lh1(
@@ -283,56 +390,26 @@ pub fn decompress_lh1(
             max: max_output,
         });
     }
-    if expected_size == 0 {
-        return Ok(Vec::new());
-    }
-    if input.is_empty() {
-        return Err(Error::Truncated);
-    }
-
-    let (d_code, d_len) = build_pos_tables();
-    let mut huff = DynamicHuffman::new();
-    let mut bits = BitReader::new(input);
-
-    let mut window = [0x20u8; WINDOW_SIZE];
-    let mut wpos = WINDOW_SIZE - MAX_MATCH;
     let mut out = Vec::with_capacity(expected_size.min(1024 * 1024));
-
-    while out.len() < expected_size {
-        let sym = huff.decode_symbol(&mut bits)?;
-        if sym < 256 {
-            let b = sym as u8;
-            out.push(b);
-            window[wpos] = b;
-            wpos = (wpos + 1) & WINDOW_MASK;
-        } else {
-            let match_len = sym - 256 + THRESHOLD;
-            let peek = usize::from(bits.peek_u8()?);
-            let upper = usize::from(d_code[peek]);
-            bits.skip_bits(d_len[peek]);
-            let lower = usize::from(bits.read_bits(6)?);
-            let dist = (upper << 6) | lower;
-
-            let mut src = wpos.wrapping_sub(dist + 1) & WINDOW_MASK;
-            for _ in 0..match_len {
-                let b = window[src];
-                src = (src + 1) & WINDOW_MASK;
-                out.push(b);
-                window[wpos] = b;
-                wpos = (wpos + 1) & WINDOW_MASK;
-                if out.len() == expected_size {
-                    break;
-                }
-            }
-        }
-    }
-
+    let mut crc = Crc16Hasher::new();
+    let mut ws = Lh1Workspace::new();
+    ws.decompress_to(
+        input,
+        expected_size,
+        max_output,
+        DecodePolicy::Strict,
+        &mut out,
+        &mut crc,
+    )?;
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc16_arc;
+
+    const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 
     struct BitWriter {
         out: Vec<u8>,
@@ -361,10 +438,10 @@ mod tests {
 
         fn encode_sym(&mut self, huff: &mut DynamicHuffman, sym: usize) {
             let mut code_bits = Vec::new();
-            let mut node = huff.prnt[sym + TREE_NODES];
+            let mut node = usize::from(huff.prnt[sym + TREE_NODES]);
             while node != ROOT {
-                let parent = huff.prnt[node];
-                let left = huff.son[parent];
+                let parent = usize::from(huff.prnt[node]);
+                let left = usize::from(huff.son[parent]);
                 code_bits.push(u8::from(node != left));
                 node = parent;
             }
@@ -479,8 +556,22 @@ mod tests {
             payload.push(((i * 37 + (i >> 5)) & 0xFF) as u8);
         }
         let compressed = encode_lh1_reference(&payload);
-        let decoded = decompress_lh1(&compressed, payload.len(), 1024 * 1024).unwrap();
-        assert_eq!(decoded, payload);
+        let mut ws = Lh1Workspace::new();
+        let mut out = Vec::new();
+        let mut crc = Crc16Hasher::new();
+        let n = ws
+            .decompress_to(
+                &compressed,
+                payload.len(),
+                1024 * 1024,
+                DecodePolicy::Strict,
+                &mut out,
+                &mut crc,
+            )
+            .unwrap();
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(out, payload);
+        assert_eq!(crc.finalize(), crc16_arc(&payload));
     }
 
     #[test]
@@ -489,6 +580,27 @@ mod tests {
         let compressed = encode_lh1_reference(payload);
         let decoded = decompress_lh1(&compressed, payload.len(), 1024).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn strict_rejects_truncated_lh1_stream_past_eof() {
+        let payload = b"truncated lh1 stream test payload";
+        let mut compressed = encode_lh1_reference(payload);
+        compressed.truncate(compressed.len() / 2);
+        let mut ws = Lh1Workspace::new();
+        let mut out = Vec::new();
+        let mut crc = Crc16Hasher::new();
+        assert_eq!(
+            ws.decompress_to(
+                &compressed,
+                payload.len(),
+                1024,
+                DecodePolicy::Strict,
+                &mut out,
+                &mut crc,
+            ),
+            Err(Error::Truncated)
+        );
     }
 
     #[test]

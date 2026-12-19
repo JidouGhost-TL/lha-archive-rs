@@ -1,43 +1,43 @@
-//! Pure-Rust, zero-dependency LHA/LZH archive container parser and extractor.
+//! Inspect and extract legacy Level 0–3 LHA/LZH archives in pure, zero-dependency
+//! Rust with bounded memory, streaming extraction, and explicit resource limits.
 //!
-//! Supports:
-//! - Header Levels 0, 1, 2, and 3
-//! - Extended headers (common header CRC `0x00`, filename `0x01`, directory `0x02`,
-//!   Windows FILETIME timestamps `0x41`, Unix timestamp `0x54`)
-//! - CRC-16/ARC (`0xA001`) header and payload verification
-//! - Compression methods `-lh0-`, `-lz4-`, `-lh1-`, `-lh4-`, `-lh5-`, and `-lhd-`
-//! - Explicit resource [`Limits`] (member count, per-member output size, total output size)
+//! # Capabilities
+//!
+//! - **Header Levels 0–3**: Parses Level 0, 1, 2, and 3 headers plus selected extended
+//!   headers (common header CRC `0x00`, filename `0x01`, directory `0x02`, Windows
+//!   FILETIME timestamps `0x41`, and Unix timestamp `0x54`).
+//! - **Decompression methods**: `-lh0-`, `-lz4-`, `-lh1-`, `-lh4-`, `-lh5-`, and `-lhd-`.
+//! - **Bounded streaming extraction**: [`Archive::extract_to`] and [`Decoder::extract_to`]
+//!   stream decompressed bytes directly into any [`std::io::Write`] sink using a fixed
+//!   4 KiB / 8 KiB ring window and incremental CRC-16/ARC verification.
+//! - **Reusable decompression tables**: Multi-block `-lh4-`/`-lh5-` streams reuse
+//!   Huffman lookup tables in place (zero per-block heap allocations after warmup) and
+//!   represent constant-symbol trees inline with zero allocation.
+//! - **Explicit resource limits**: [`Limits`] bounds member count (`max_members`),
+//!   per-member output size (`max_output_bytes`), and cumulative bulk extraction size
+//!   (`max_total_output_bytes`, enforced by [`Archive::extract_all`]).
+//! - **Raw & normalized path metadata**: [`Entry`] preserves raw filename and directory
+//!   bytes ([`Entry::raw_name`], [`Entry::raw_dir`]) alongside a lexically normalized
+//!   relative display path ([`Entry::path`]).
 //!
 //! # Example
 //!
 //! ```
-//! use lha_archive::{crc16_arc, Archive, Limits, Method};
+//! use lha_archive::{Archive, Error, Limits};
 //!
-//! let payload = b"Hello, LHA!";
-//! let crc = crc16_arc(payload);
-//! let name = b"hello.txt";
-//! let mut hdr = Vec::new();
-//! hdr.extend_from_slice(b"-lh0-");
-//! hdr.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-//! hdr.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-//! hdr.extend_from_slice(&0u32.to_le_bytes());
-//! hdr.push(0x20);
-//! hdr.push(0x00); // Level 0
-//! hdr.push(name.len() as u8);
-//! hdr.extend_from_slice(name);
-//! hdr.extend_from_slice(&crc.to_le_bytes());
+//! fn inspect_and_stream(bytes: &[u8]) -> Result<(), Error> {
+//!     let archive = Archive::parse_with_limits(bytes, Limits::default())?;
 //!
-//! let sum = hdr.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-//! let mut archive_bytes = vec![hdr.len() as u8, sum];
-//! archive_bytes.extend_from_slice(&hdr);
-//! archive_bytes.extend_from_slice(payload);
-//! archive_bytes.push(0x00);
-//!
-//! let archive = Archive::parse_with_limits(&archive_bytes, Limits::default())?;
-//! assert_eq!(archive.entries().len(), 1);
-//! assert_eq!(archive.entries()[0].method, Method::Lh0);
-//! assert_eq!(archive.extract(&archive.entries()[0])?, payload);
-//! # Ok::<(), lha_archive::Error>(())
+//!     for (idx, entry) in archive.entries().iter().enumerate() {
+//!         if !entry.is_dir() {
+//!             let mut out = Vec::new();
+//!             let written = archive.extract_to(idx, &mut out)?;
+//!             assert_eq!(written, out.len() as u64);
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! # let _ = inspect_and_stream;
 //! ```
 
 #![forbid(unsafe_code)]
@@ -47,8 +47,10 @@ mod crc16;
 mod header;
 mod lh1;
 mod lh5;
+mod window;
 
 use std::fmt;
+use std::io::{self, Write};
 
 pub use crc16::{crc16_arc, Crc16Hasher};
 pub use header::sanitize_entry_path;
@@ -56,13 +58,24 @@ pub use lh1::decompress_lh1;
 pub use lh5::{decompress_lh4, decompress_lh5};
 
 /// Resource limits enforced during archive parsing and extraction.
+///
+/// # Scope of each limit
+///
+/// - `max_members` is enforced during [`Archive::parse_with_limits`].
+/// - `max_output_bytes` is enforced on every single-member extraction call
+///   ([`Archive::extract`], [`Archive::extract_to`], [`Archive::extract_entry_to`],
+///   and [`Decoder::extract_to`]).
+/// - `max_total_output_bytes` is enforced cumulatively by [`Archive::extract_all`].
+///   Repeated individual calls to [`Archive::extract`] or [`Archive::extract_to`]
+///   do **not** track a cross-call cumulative budget; callers writing a custom
+///   extraction loop should enforce their own aggregate cap if needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Maximum number of entries allowed in a single archive.
+    /// Maximum number of entries allowed in a single archive (default: `10_000`).
     pub max_members: usize,
-    /// Maximum uncompressed size allowed for any single entry (in bytes).
+    /// Maximum uncompressed size allowed for any single entry in bytes (default: 64 MiB).
     pub max_output_bytes: usize,
-    /// Maximum cumulative uncompressed size allowed across `extract_all` (in bytes).
+    /// Maximum cumulative uncompressed size allowed across [`Archive::extract_all`] in bytes (default: 256 MiB).
     pub max_total_output_bytes: usize,
 }
 
@@ -74,6 +87,22 @@ impl Default for Limits {
             max_total_output_bytes: 256 * 1024 * 1024,
         }
     }
+}
+
+/// Controls strictness when decoding compressed and stored LHA streams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DecodePolicy {
+    /// Strict validation (default):
+    /// - Stored members (`-lh0-` / `-lz4-`) must have `compressed_size == original_size`.
+    /// - `-lh1-`, `-lh4-`, and `-lh5-` matches must not extend past `original_size`.
+    /// - `-lh1-` bitstreams must not consume bits past the end of the compressed payload.
+    #[default]
+    Strict,
+    /// Historical compatibility mode:
+    /// - Stored members may have trailing padding (`compressed_size >= original_size`).
+    /// - Final LZSS matches that extend past `original_size` are clipped to `original_size`.
+    /// - `-lh1-` bitstreams may consume up to 8 synthetic zero bytes past EOF.
+    Compatible,
 }
 
 /// Errors returned while parsing or extracting LHA/LZH archives.
@@ -119,6 +148,29 @@ pub enum Error {
         /// Configured maximum value.
         max: usize,
     },
+    /// Entry index is out of bounds for the archive.
+    EntryOutOfBounds {
+        /// Requested entry index.
+        index: usize,
+        /// Total number of entries in the archive.
+        len: usize,
+    },
+    /// The output sink returned an I/O error during streaming extraction.
+    Io {
+        /// The underlying [`io::ErrorKind`].
+        kind: io::ErrorKind,
+        /// Human-readable error message from the sink.
+        message: String,
+    },
+}
+
+impl Error {
+    pub(crate) fn from_io(err: io::Error) -> Self {
+        Self::Io {
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -144,6 +196,13 @@ impl fmt::Display for Error {
             Self::LimitExceeded { limit, actual, max } => {
                 write!(f, "LHA limit `{limit}` exceeded: {actual} > {max}")
             }
+            Self::EntryOutOfBounds { index, len } => {
+                write!(
+                    f,
+                    "LHA entry index {index} out of bounds (archive has {len} entries)"
+                )
+            }
+            Self::Io { message, .. } => write!(f, "LHA extraction sink I/O error: {message}"),
         }
     }
 }
@@ -223,10 +282,25 @@ pub struct Timestamp {
 }
 
 /// Metadata for a single member inside an LHA/LZH archive.
+///
+/// Both the lexically normalized ASCII display path (`path`) and the unmodified raw
+/// header bytes (`raw_name`, `raw_dir`) are retained so callers working with legacy
+/// Shift-JIS / CP932 or other non-UTF-8 archives can decode names with their own
+/// character-encoding policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Sanitized relative path (using `/` separators).
+    /// Lexically normalized relative display path (using `/` separators, with non-ASCII
+    /// and control bytes mapped to `_` and empty / `.` / `..` components stripped).
+    ///
+    /// Callers writing extracted files to disk remain responsible for validating
+    /// destination paths against OS-specific rules and collisions.
     pub path: String,
+    /// Unmodified raw filename bytes from the base header or `0x01` extended header.
+    pub raw_name: Vec<u8>,
+    /// Unmodified raw directory bytes from the `0x02` extended header, if present.
+    ///
+    /// Note that LHA `0x02` extended headers conventionally use `0xFF` as a directory separator.
+    pub raw_dir: Option<Vec<u8>>,
     /// Compression method identifier.
     pub method: Method,
     /// LHA header level (`0`, `1`, `2`, or `3`).
@@ -251,6 +325,189 @@ impl Entry {
     pub const fn is_dir(&self) -> bool {
         matches!(self.method, Method::Lhd)
     }
+
+    /// Return the lexically normalized relative display path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Return the unmodified raw filename bytes from the archive header.
+    #[must_use]
+    pub fn raw_name(&self) -> &[u8] {
+        &self.raw_name
+    }
+
+    /// Return the unmodified raw directory bytes from the `0x02` extended header, if present.
+    #[must_use]
+    pub fn raw_dir(&self) -> Option<&[u8]> {
+        self.raw_dir.as_deref()
+    }
+
+    /// Return the combined raw directory and filename bytes, joined by `/` when
+    /// a non-empty `raw_dir` is present (with `0xFF` separators left intact for
+    /// caller-controlled decoding).
+    #[must_use]
+    pub fn raw_path_bytes(&self) -> Vec<u8> {
+        match &self.raw_dir {
+            Some(dir) if !dir.is_empty() => {
+                let mut combined = Vec::with_capacity(dir.len() + 1 + self.raw_name.len());
+                combined.extend_from_slice(dir);
+                if !dir.ends_with(b"/") && !dir.ends_with(&[0xFF]) {
+                    combined.push(b'/');
+                }
+                combined.extend_from_slice(&self.raw_name);
+                combined
+            }
+            _ => self.raw_name.clone(),
+        }
+    }
+}
+
+/// Reusable decompression workspace for extracting multiple entries without
+/// reallocating internal Huffman tables or LZSS ring windows.
+pub struct Decoder {
+    lh1: lh1::Lh1Workspace,
+    lh5: lh5::Lh5Workspace,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder").finish_non_exhaustive()
+    }
+}
+
+impl Decoder {
+    /// Create a new reusable [`Decoder`] workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            lh1: lh1::Lh1Workspace::new(),
+            lh5: lh5::Lh5Workspace::new(),
+        }
+    }
+
+    /// Stream-decompress and CRC-verify the archive entry at `index` into `sink`,
+    /// reusing this decoder's internal Huffman tables and sliding window.
+    ///
+    /// Returns the number of uncompressed bytes written to `sink`.
+    ///
+    /// **Note on streaming errors:** Bytes are written to `sink` incrementally as they
+    /// are decompressed. If a mid-stream truncation or final CRC-16 mismatch occurs,
+    /// `sink` may already have received partial or unverified output.
+    pub fn extract_to<W: Write>(
+        &mut self,
+        archive: &Archive<'_>,
+        index: usize,
+        sink: &mut W,
+    ) -> Result<u64, Error> {
+        let entry = archive.entries.get(index).ok_or(Error::EntryOutOfBounds {
+            index,
+            len: archive.entries.len(),
+        })?;
+        self.extract_entry_to(archive, entry, sink)
+    }
+
+    /// Stream-decompress and CRC-verify `entry` from `archive` into `sink`,
+    /// respecting `archive.limits().max_output_bytes`.
+    pub fn extract_entry_to<W: Write>(
+        &mut self,
+        archive: &Archive<'_>,
+        entry: &Entry,
+        sink: &mut W,
+    ) -> Result<u64, Error> {
+        self.extract_entry_to_with_max_output(archive, entry, archive.limits.max_output_bytes, sink)
+    }
+
+    /// Stream-decompress and CRC-verify `entry` from `archive` into `sink` with an
+    /// explicit per-entry output byte limit.
+    pub fn extract_entry_to_with_max_output<W: Write>(
+        &mut self,
+        archive: &Archive<'_>,
+        entry: &Entry,
+        max_output_bytes: usize,
+        sink: &mut W,
+    ) -> Result<u64, Error> {
+        let orig_len = entry.original_size as usize;
+        if orig_len > max_output_bytes {
+            return Err(Error::LimitExceeded {
+                limit: "max_output_bytes",
+                actual: orig_len,
+                max: max_output_bytes,
+            });
+        }
+
+        let compressed = archive.compressed_payload(entry)?;
+        let mut crc = Crc16Hasher::new();
+
+        let written = match entry.method {
+            Method::Lhd => {
+                if orig_len != 0 {
+                    return Err(Error::InvalidHeader(
+                        "-lhd- directory entry has non-zero original_size".to_string(),
+                    ));
+                }
+                0u64
+            }
+            Method::Lh0 | Method::Lz4 => {
+                if compressed.len() < orig_len {
+                    return Err(Error::Truncated);
+                }
+                if archive.decode_policy == DecodePolicy::Strict && compressed.len() > orig_len {
+                    return Err(Error::InvalidStream(
+                        "stored member compressed_size exceeds declared original_size".to_string(),
+                    ));
+                }
+                let slice = &compressed[..orig_len];
+                crc.update(slice);
+                sink.write_all(slice).map_err(Error::from_io)?;
+                orig_len as u64
+            }
+            Method::Lh1 => self.lh1.decompress_to(
+                compressed,
+                orig_len,
+                max_output_bytes,
+                archive.decode_policy,
+                sink,
+                &mut crc,
+            )?,
+            Method::Lh4 => self.lh5.decompress_lh4_to(
+                compressed,
+                orig_len,
+                max_output_bytes,
+                archive.decode_policy,
+                sink,
+                &mut crc,
+            )?,
+            Method::Lh5 => self.lh5.decompress_lh5_to(
+                compressed,
+                orig_len,
+                max_output_bytes,
+                archive.decode_policy,
+                sink,
+                &mut crc,
+            )?,
+            other => return Err(Error::UnsupportedMethod(other)),
+        };
+
+        if let Some(expected_crc) = entry.crc16 {
+            let actual_crc = crc.finalize();
+            if actual_crc != expected_crc {
+                return Err(Error::CrcMismatch {
+                    expected: expected_crc,
+                    actual: actual_crc,
+                });
+            }
+        }
+
+        Ok(written)
+    }
 }
 
 /// Parsed view over an LHA/LZH archive byte slice.
@@ -259,15 +516,16 @@ pub struct Archive<'a> {
     data: &'a [u8],
     entries: Vec<Entry>,
     limits: Limits,
+    decode_policy: DecodePolicy,
 }
 
 impl<'a> Archive<'a> {
-    /// Parse an LHA/LZH archive using [`Limits::default()`].
+    /// Parse an LHA/LZH archive using [`Limits::default()`] and [`DecodePolicy::Strict`].
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
         Self::parse_with_limits(data, Limits::default())
     }
 
-    /// Parse an LHA/LZH archive enforcing the supplied [`Limits`].
+    /// Parse an LHA/LZH archive enforcing the supplied [`Limits`] and [`DecodePolicy::Strict`].
     pub fn parse_with_limits(data: &'a [u8], limits: Limits) -> Result<Self, Error> {
         if data.is_empty() {
             return Err(Error::TooShort);
@@ -310,7 +568,21 @@ impl<'a> Archive<'a> {
             data,
             entries,
             limits,
+            decode_policy: DecodePolicy::Strict,
         })
+    }
+
+    /// Set the [`DecodePolicy`] used when extracting members from this archive.
+    #[must_use]
+    pub const fn with_decode_policy(mut self, policy: DecodePolicy) -> Self {
+        self.decode_policy = policy;
+        self
+    }
+
+    /// Return the active [`DecodePolicy`] for this archive.
+    #[must_use]
+    pub const fn decode_policy(&self) -> DecodePolicy {
+        self.decode_policy
     }
 
     /// Return the parsed archive entries in archive order.
@@ -334,12 +606,60 @@ impl<'a> Archive<'a> {
         self.data.get(start..end).ok_or(Error::Truncated)
     }
 
-    /// Decompress and CRC-verify a single archive entry, respecting `self.limits().max_output_bytes`.
+    /// Stream-decompress and CRC-verify the entry at `index` into `sink` using
+    /// bounded O(1) history memory and incremental CRC-16/ARC verification.
+    ///
+    /// Enforces `self.limits().max_output_bytes`. Returns the number of uncompressed
+    /// bytes written to `sink`.
+    ///
+    /// **Note on streaming errors:** Bytes are written to `sink` incrementally as they
+    /// are decompressed, so `sink` may already have received partial or unverified output
+    /// if an error (such as [`Error::CrcMismatch`]) is returned.
+    pub fn extract_to<W: Write>(&self, index: usize, sink: &mut W) -> Result<u64, Error> {
+        let mut decoder = Decoder::new();
+        decoder.extract_to(self, index, sink)
+    }
+
+    /// Stream-decompress and CRC-verify `entry` into `sink` using bounded O(1) history
+    /// memory and incremental CRC-16/ARC verification.
+    ///
+    /// Enforces `self.limits().max_output_bytes`. Returns the number of uncompressed
+    /// bytes written to `sink`.
+    pub fn extract_entry_to<W: Write>(&self, entry: &Entry, sink: &mut W) -> Result<u64, Error> {
+        let mut decoder = Decoder::new();
+        decoder.extract_entry_to(self, entry, sink)
+    }
+
+    /// Stream-decompress and CRC-verify `entry` into `sink` with an explicit per-entry
+    /// output limit.
+    pub fn extract_entry_to_with_max_output<W: Write>(
+        &self,
+        entry: &Entry,
+        max_output_bytes: usize,
+        sink: &mut W,
+    ) -> Result<u64, Error> {
+        let mut decoder = Decoder::new();
+        decoder.extract_entry_to_with_max_output(self, entry, max_output_bytes, sink)
+    }
+
+    /// Decompress and CRC-verify a single archive entry into a `Vec<u8>`,
+    /// respecting `self.limits().max_output_bytes`.
     pub fn extract(&self, entry: &Entry) -> Result<Vec<u8>, Error> {
         self.extract_with_max_output(entry, self.limits.max_output_bytes)
     }
 
-    /// Decompress and CRC-verify a single archive entry with an explicit per-entry output limit.
+    /// Decompress and CRC-verify the entry at `index` into a `Vec<u8>`,
+    /// respecting `self.limits().max_output_bytes`.
+    pub fn extract_by_index(&self, index: usize) -> Result<Vec<u8>, Error> {
+        let entry = self.entries.get(index).ok_or(Error::EntryOutOfBounds {
+            index,
+            len: self.entries.len(),
+        })?;
+        self.extract(entry)
+    }
+
+    /// Decompress and CRC-verify a single archive entry into a `Vec<u8>` with an
+    /// explicit per-entry output limit.
     pub fn extract_with_max_output(
         &self,
         entry: &Entry,
@@ -353,54 +673,32 @@ impl<'a> Archive<'a> {
                 max: max_output_bytes,
             });
         }
-
-        let compressed = self.compressed_payload(entry)?;
-
-        let output = match entry.method {
-            Method::Lhd => {
-                if orig_len != 0 {
-                    return Err(Error::InvalidHeader(
-                        "-lhd- directory entry has non-zero original_size".to_string(),
-                    ));
-                }
-                Vec::new()
-            }
-            Method::Lh0 | Method::Lz4 => {
-                if compressed.len() < orig_len {
-                    return Err(Error::Truncated);
-                }
-                compressed[..orig_len].to_vec()
-            }
-            Method::Lh1 => decompress_lh1(compressed, orig_len, max_output_bytes)?,
-            Method::Lh4 => decompress_lh4(compressed, orig_len, max_output_bytes)?,
-            Method::Lh5 => decompress_lh5(compressed, orig_len, max_output_bytes)?,
-            other => return Err(Error::UnsupportedMethod(other)),
-        };
-
-        if let Some(expected_crc) = entry.crc16 {
-            let actual_crc = crc16_arc(&output);
-            if actual_crc != expected_crc {
-                return Err(Error::CrcMismatch {
-                    expected: expected_crc,
-                    actual: actual_crc,
-                });
-            }
-        }
-
-        Ok(output)
+        let mut out = Vec::with_capacity(orig_len.min(1024 * 1024));
+        self.extract_entry_to_with_max_output(entry, max_output_bytes, &mut out)?;
+        Ok(out)
     }
 
     /// Extract all non-directory entries in archive order, enforcing both
     /// `max_output_bytes` per entry and `max_total_output_bytes` cumulatively.
+    ///
+    /// Reuses a single internal [`Decoder`] workspace across all extracted entries.
     pub fn extract_all(&self) -> Result<Vec<(String, Vec<u8>)>, Error> {
         let mut results = Vec::with_capacity(self.entries.len());
         let mut total_bytes = 0usize;
+        let mut decoder = Decoder::new();
 
         for entry in &self.entries {
             if entry.is_dir() {
                 continue;
             }
             let orig_len = entry.original_size as usize;
+            if orig_len > self.limits.max_output_bytes {
+                return Err(Error::LimitExceeded {
+                    limit: "max_output_bytes",
+                    actual: orig_len,
+                    max: self.limits.max_output_bytes,
+                });
+            }
             let next_total = total_bytes
                 .checked_add(orig_len)
                 .ok_or(Error::LimitExceeded {
@@ -415,7 +713,8 @@ impl<'a> Archive<'a> {
                     max: self.limits.max_total_output_bytes,
                 });
             }
-            let bytes = self.extract(entry)?;
+            let mut bytes = Vec::with_capacity(orig_len.min(1024 * 1024));
+            decoder.extract_entry_to(self, entry, &mut bytes)?;
             total_bytes = next_total;
             results.push((entry.path.clone(), bytes));
         }

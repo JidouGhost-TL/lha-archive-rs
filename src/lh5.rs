@@ -4,7 +4,11 @@
 //! - `-lh4-`: 4 KiB sliding window (`NP = 13`, `DICBIT = 12`)
 //! - `-lh5-`: 8 KiB sliding window (`NP = 14`, `DICBIT = 13`)
 
-use crate::Error;
+use std::io::Write;
+
+use crate::crc16::Crc16Hasher;
+use crate::window::RingWindow;
+use crate::{DecodePolicy, Error};
 
 const NC: usize = 510; // 256 literals + 254 match lengths (3..=256)
 const NT: usize = 19; // code-length tree alphabet size
@@ -20,7 +24,8 @@ struct BitReader<'a> {
     pos: usize,
     bit_buf: u32,
     bits_in: u8,
-    bits_consumed: usize,
+    bits_consumed: u64,
+    total_bits: u64,
 }
 
 impl<'a> BitReader<'a> {
@@ -31,9 +36,11 @@ impl<'a> BitReader<'a> {
             bit_buf: 0,
             bits_in: 0,
             bits_consumed: 0,
+            total_bits: (data.len() as u64).saturating_mul(8),
         }
     }
 
+    #[inline]
     fn ensure(&mut self, n: u8) {
         while self.bits_in < n {
             let b = if self.pos < self.data.len() {
@@ -48,6 +55,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     fn peek(&mut self, n: u8) -> u32 {
         if n == 0 {
             return 0;
@@ -56,26 +64,33 @@ impl<'a> BitReader<'a> {
         (self.bit_buf >> (self.bits_in - n)) & ((1u32 << n) - 1)
     }
 
+    #[inline]
     fn drop_bits(&mut self, n: u8) {
         self.ensure(n);
         self.bits_in -= n;
-        self.bits_consumed += usize::from(n);
+        self.bits_consumed += u64::from(n);
     }
 
+    #[inline]
     fn get_bits(&mut self, n: u8) -> u32 {
         let v = self.peek(n);
         self.drop_bits(n);
         v
     }
 
+    #[inline]
     fn overread(&self) -> bool {
-        self.bits_consumed > self.data.len().saturating_mul(8)
+        self.bits_consumed > self.total_bits
     }
 }
 
-/// Canonical Huffman table with O(1) lookup for codes up to `table_bits` and binary tree fallback.
+/// Reusable canonical Huffman table with O(1) lookup for codes up to `table_bits`,
+/// binary tree fallback for longer codes, and zero-allocation inline constant-symbol mode.
 struct HuffTable {
     table_bits: u8,
+    max_nchar: usize,
+    single: Option<u16>,
+    nchar: usize,
     table: Vec<u16>,
     left: Vec<u16>,
     right: Vec<u16>,
@@ -83,7 +98,28 @@ struct HuffTable {
 }
 
 impl HuffTable {
-    fn build(nchar: usize, bit_len: &[u8], table_bits: u8) -> Result<Self, Error> {
+    fn new(table_bits: u8, max_nchar: usize) -> Self {
+        Self {
+            table_bits,
+            max_nchar,
+            single: None,
+            nchar: 0,
+            table: Vec::new(),
+            left: Vec::new(),
+            right: Vec::new(),
+            bit_len: Vec::new(),
+        }
+    }
+
+    /// Represent a constant single-symbol Huffman tree inline with zero heap allocations.
+    #[inline]
+    fn set_single(&mut self, sym: u16) {
+        self.single = Some(sym);
+        self.nchar = 0;
+    }
+
+    /// Rebuild the canonical Huffman table in place, reusing existing buffer capacity.
+    fn rebuild(&mut self, nchar: usize, bit_len: &[u8]) -> Result<(), Error> {
         let mut count = [0u32; 17];
         for &bl in &bit_len[..nchar] {
             if bl > 16 {
@@ -105,6 +141,7 @@ impl HuffTable {
             ));
         }
 
+        let table_bits = self.table_bits;
         let jutbits = 16 - u32::from(table_bits);
         let mut weight = [0u32; 17];
         for i in 1..=usize::from(table_bits) {
@@ -120,9 +157,32 @@ impl HuffTable {
         }
 
         let table_size = 1usize << table_bits;
-        let mut table = vec![0u16; table_size];
-        let mut left = vec![0u16; 2 * nchar + 1];
-        let mut right = vec![0u16; 2 * nchar + 1];
+        let max_tree = 2 * self.max_nchar + 1;
+        let tree_size = 2 * nchar + 1;
+
+        if self.table.capacity() < table_size {
+            self.table.reserve_exact(table_size - self.table.len());
+        }
+        if self.left.capacity() < max_tree {
+            self.left.reserve_exact(max_tree - self.left.len());
+        }
+        if self.right.capacity() < max_tree {
+            self.right.reserve_exact(max_tree - self.right.len());
+        }
+        if self.bit_len.capacity() < self.max_nchar {
+            self.bit_len
+                .reserve_exact(self.max_nchar - self.bit_len.len());
+        }
+
+        self.table.clear();
+        self.table.resize(table_size, 0);
+        self.left.clear();
+        self.left.resize(tree_size, 0);
+        self.right.clear();
+        self.right.resize(tree_size, 0);
+        self.bit_len.clear();
+        self.bit_len.extend_from_slice(&bit_len[..nchar]);
+
         let mut avail = nchar as u16;
         let mask = 1u32 << (15 - u32::from(table_bits));
 
@@ -137,7 +197,7 @@ impl HuffTable {
                 if next_code as usize > table_size {
                     return Err(Error::InvalidStream("Huffman table overflow".to_string()));
                 }
-                for slot in &mut table[code as usize..next_code as usize] {
+                for slot in &mut self.table[code as usize..next_code as usize] {
                     *slot = ch as u16;
                 }
             } else {
@@ -149,28 +209,28 @@ impl HuffTable {
                 let mut i = len - usize::from(table_bits);
                 while i != 0 {
                     let node_val = if cur_slot_is_table {
-                        table[idx]
+                        self.table[idx]
                     } else if cur_is_left {
-                        left[cur_node]
+                        self.left[cur_node]
                     } else {
-                        right[cur_node]
+                        self.right[cur_node]
                     };
                     let next_node = if node_val == 0 {
                         let a = avail;
-                        if usize::from(a) >= left.len() {
+                        if usize::from(a) >= self.left.len() {
                             return Err(Error::InvalidStream(
                                 "Huffman tree node overflow".to_string(),
                             ));
                         }
                         avail += 1;
-                        left[usize::from(a)] = 0;
-                        right[usize::from(a)] = 0;
+                        self.left[usize::from(a)] = 0;
+                        self.right[usize::from(a)] = 0;
                         if cur_slot_is_table {
-                            table[idx] = a;
+                            self.table[idx] = a;
                         } else if cur_is_left {
-                            left[cur_node] = a;
+                            self.left[cur_node] = a;
                         } else {
-                            right[cur_node] = a;
+                            self.right[cur_node] = a;
                         }
                         a
                     } else {
@@ -183,36 +243,27 @@ impl HuffTable {
                     i -= 1;
                 }
                 if cur_is_left {
-                    left[cur_node] = ch as u16;
+                    self.left[cur_node] = ch as u16;
                 } else {
-                    right[cur_node] = ch as u16;
+                    self.right[cur_node] = ch as u16;
                 }
             }
             start[len] = next_code;
         }
 
-        Ok(Self {
-            table_bits,
-            table,
-            left,
-            right,
-            bit_len: bit_len[..nchar].to_vec(),
-        })
+        self.single = None;
+        self.nchar = nchar;
+        Ok(())
     }
 
-    fn single(sym: u16, table_bits: u8) -> Self {
-        Self {
-            table_bits,
-            table: vec![sym; 1usize << table_bits],
-            left: Vec::new(),
-            right: Vec::new(),
-            bit_len: vec![0; usize::from(sym) + 1],
-        }
-    }
-
+    #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<usize, Error> {
+        if let Some(sym) = self.single {
+            return Ok(usize::from(sym));
+        }
+
         let mut sym = usize::from(self.table[br.peek(self.table_bits) as usize]);
-        let nchar = self.bit_len.len();
+        let nchar = self.nchar;
         if sym < nchar {
             let bl = self.bit_len[sym];
             br.drop_bits(bl);
@@ -243,12 +294,192 @@ impl HuffTable {
     }
 }
 
+/// Reusable scratch storage for `-lh4-` and `-lh5-` static Huffman decompression.
+///
+/// Reuses Huffman lookup tables across blocks within a stream and across multiple
+/// extracted entries so multi-block streams perform zero per-block heap allocations
+/// after initialization.
+pub(crate) struct Lh5Workspace {
+    c_table: HuffTable,
+    /// Shared 8-bit table used first as the PT code-length table and then as the P distance table.
+    pt_table: HuffTable,
+    pt_len: [u8; NT],
+    c_len: [u8; NC],
+    window: RingWindow<8192>,
+}
+
+impl Lh5Workspace {
+    pub(crate) fn new() -> Self {
+        Self {
+            c_table: HuffTable::new(12, NC),
+            pt_table: HuffTable::new(8, NT),
+            pt_len: [0u8; NT],
+            c_len: [0u8; NC],
+            window: RingWindow::new(0),
+        }
+    }
+
+    pub(crate) fn decompress_lh4_to<W: Write>(
+        &mut self,
+        input: &[u8],
+        expected_size: usize,
+        max_output: usize,
+        policy: DecodePolicy,
+        sink: &mut W,
+        crc: &mut Crc16Hasher,
+    ) -> Result<u64, Error> {
+        self.decompress_static_to(
+            input,
+            expected_size,
+            max_output,
+            NP_LH4,
+            4096,
+            policy,
+            sink,
+            crc,
+        )
+    }
+
+    pub(crate) fn decompress_lh5_to<W: Write>(
+        &mut self,
+        input: &[u8],
+        expected_size: usize,
+        max_output: usize,
+        policy: DecodePolicy,
+        sink: &mut W,
+        crc: &mut Crc16Hasher,
+    ) -> Result<u64, Error> {
+        self.decompress_static_to(
+            input,
+            expected_size,
+            max_output,
+            NP_LH5,
+            8192,
+            policy,
+            sink,
+            crc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompress_static_to<W: Write>(
+        &mut self,
+        input: &[u8],
+        expected_size: usize,
+        max_output: usize,
+        np: usize,
+        window_size: usize,
+        policy: DecodePolicy,
+        sink: &mut W,
+        crc: &mut Crc16Hasher,
+    ) -> Result<u64, Error> {
+        if expected_size > max_output {
+            return Err(Error::LimitExceeded {
+                limit: "max_output_bytes",
+                actual: expected_size,
+                max: max_output,
+            });
+        }
+        if expected_size == 0 {
+            return Ok(0);
+        }
+        if input.is_empty() {
+            return Err(Error::Truncated);
+        }
+
+        let mut br = BitReader::new(input);
+        self.window.reset(0);
+        let mut blocksize: usize = 0;
+        let expected_u64 = expected_size as u64;
+
+        while self.window.written() < expected_u64 {
+            if blocksize == 0 {
+                blocksize = br.get_bits(16) as usize;
+                if br.overread() {
+                    return Err(Error::Truncated);
+                }
+                if blocksize == 0 {
+                    return Err(Error::InvalidStream(
+                        "unexpected zero blocksize in -lh4-/-lh5- stream".to_string(),
+                    ));
+                }
+                read_pt_len(
+                    &mut br,
+                    NT,
+                    TBIT,
+                    Some(3),
+                    &mut self.pt_len,
+                    &mut self.pt_table,
+                )?;
+                read_c_len(&mut br, &self.pt_table, &mut self.c_len, &mut self.c_table)?;
+                read_pt_len(
+                    &mut br,
+                    np,
+                    PBIT,
+                    None,
+                    &mut self.pt_len,
+                    &mut self.pt_table,
+                )?;
+                if br.overread() {
+                    return Err(Error::Truncated);
+                }
+            }
+            blocksize -= 1;
+
+            let sym = self.c_table.decode(&mut br)?;
+            if sym < 256 {
+                self.window.push_literal(sym as u8, sink, crc)?;
+            } else {
+                let length = sym - 256 + THRESHOLD;
+                let p_sym = self.pt_table.decode(&mut br)?;
+                let offset_minus_1 = if p_sym <= 1 {
+                    p_sym
+                } else {
+                    let extra_bits = (p_sym - 1) as u8;
+                    (1usize << extra_bits) + (br.get_bits(extra_bits) as usize)
+                };
+                let distance = offset_minus_1 + 1;
+                if distance > window_size {
+                    return Err(Error::InvalidStream(
+                        "LZSS back-reference distance exceeds sliding window".to_string(),
+                    ));
+                }
+
+                let remaining = (expected_u64 - self.window.written()) as usize;
+                let copy_len = if length > remaining {
+                    match policy {
+                        DecodePolicy::Strict => {
+                            return Err(Error::InvalidStream(
+                                "LZSS match extends past declared original_size".to_string(),
+                            ));
+                        }
+                        DecodePolicy::Compatible => remaining,
+                    }
+                } else {
+                    length
+                };
+
+                self.window.push_match(distance, copy_len, sink, crc)?;
+            }
+
+            if br.overread() {
+                return Err(Error::Truncated);
+            }
+        }
+
+        self.window.flush(sink, crc)?;
+        Ok(self.window.written())
+    }
+}
+
 fn read_pt_len(
     br: &mut BitReader<'_>,
     nn: usize,
     nbit: u8,
     i_special: Option<usize>,
-) -> Result<HuffTable, Error> {
+    pt_len: &mut [u8; NT],
+    table: &mut HuffTable,
+) -> Result<(), Error> {
     let n = br.get_bits(nbit) as usize;
     if n == 0 {
         let c = br.get_bits(nbit) as u16;
@@ -257,14 +488,15 @@ fn read_pt_len(
                 "single PT/P symbol out of range".to_string(),
             ));
         }
-        return Ok(HuffTable::single(c, 8));
+        table.set_single(c);
+        return Ok(());
     }
     if n > nn {
         return Err(Error::InvalidStream(
             "PT/P table symbol count out of range".to_string(),
         ));
     }
-    let mut pt_len = vec![0u8; nn];
+    pt_len[..nn].fill(0);
     let mut i = 0usize;
     while i < n {
         let mut c = br.peek(3) as u8;
@@ -299,10 +531,15 @@ fn read_pt_len(
             }
         }
     }
-    HuffTable::build(nn, &pt_len, 8)
+    table.rebuild(nn, pt_len)
 }
 
-fn read_c_len(br: &mut BitReader<'_>, pt_table: &HuffTable) -> Result<HuffTable, Error> {
+fn read_c_len(
+    br: &mut BitReader<'_>,
+    pt_table: &HuffTable,
+    c_len: &mut [u8; NC],
+    c_table: &mut HuffTable,
+) -> Result<(), Error> {
     let n = br.get_bits(CBIT) as usize;
     if n == 0 {
         let c = br.get_bits(CBIT) as u16;
@@ -311,14 +548,15 @@ fn read_c_len(br: &mut BitReader<'_>, pt_table: &HuffTable) -> Result<HuffTable,
                 "single C symbol out of range".to_string(),
             ));
         }
-        return Ok(HuffTable::single(c, 12));
+        c_table.set_single(c);
+        return Ok(());
     }
     if n > NC {
         return Err(Error::InvalidStream(
             "C table symbol count out of range".to_string(),
         ));
     }
-    let mut c_len = vec![0u8; NC];
+    c_len[..NC].fill(0);
     let mut i = 0usize;
     while i < n {
         let sym = pt_table.decode(br)?;
@@ -340,92 +578,7 @@ fn read_c_len(br: &mut BitReader<'_>, pt_table: &HuffTable) -> Result<HuffTable,
             i += 1;
         }
     }
-    HuffTable::build(NC, &c_len, 12)
-}
-
-fn decompress_lh_static(
-    input: &[u8],
-    expected_size: usize,
-    max_output: usize,
-    np: usize,
-    window_size: usize,
-) -> Result<Vec<u8>, Error> {
-    if expected_size > max_output {
-        return Err(Error::LimitExceeded {
-            limit: "max_output_bytes",
-            actual: expected_size,
-            max: max_output,
-        });
-    }
-    if expected_size == 0 {
-        return Ok(Vec::new());
-    }
-    if input.is_empty() {
-        return Err(Error::Truncated);
-    }
-
-    let mut br = BitReader::new(input);
-    let mut out = Vec::with_capacity(expected_size.min(1024 * 1024));
-    let mut blocksize: usize = 0;
-    let mut c_table = HuffTable::single(0, 12);
-    let mut p_table = HuffTable::single(0, 8);
-
-    while out.len() < expected_size {
-        if blocksize == 0 {
-            blocksize = br.get_bits(16) as usize;
-            if br.overread() {
-                return Err(Error::Truncated);
-            }
-            if blocksize == 0 {
-                return Err(Error::InvalidStream(
-                    "unexpected zero blocksize in -lh4-/-lh5- stream".to_string(),
-                ));
-            }
-            let t_table = read_pt_len(&mut br, NT, TBIT, Some(3))?;
-            c_table = read_c_len(&mut br, &t_table)?;
-            p_table = read_pt_len(&mut br, np, PBIT, None)?;
-            if br.overread() {
-                return Err(Error::Truncated);
-            }
-        }
-        blocksize -= 1;
-
-        let sym = c_table.decode(&mut br)?;
-        if sym < 256 {
-            out.push(sym as u8);
-        } else {
-            let length = sym - 256 + THRESHOLD;
-            let p_sym = p_table.decode(&mut br)?;
-            let offset_minus_1 = if p_sym <= 1 {
-                p_sym
-            } else {
-                let extra_bits = (p_sym - 1) as u8;
-                (1usize << extra_bits) + (br.get_bits(extra_bits) as usize)
-            };
-            let distance = offset_minus_1 + 1;
-            if distance > window_size {
-                return Err(Error::InvalidStream(
-                    "LZSS back-reference distance exceeds sliding window".to_string(),
-                ));
-            }
-            let copy_len = length.min(expected_size - out.len());
-            for _ in 0..copy_len {
-                let b = if distance <= out.len() {
-                    out[out.len() - distance]
-                } else {
-                    // LHA dictionary is pre-initialized with ASCII spaces (0x20).
-                    0x20
-                };
-                out.push(b);
-            }
-        }
-
-        if br.overread() {
-            return Err(Error::Truncated);
-        }
-    }
-
-    Ok(out)
+    c_table.rebuild(NC, c_len)
 }
 
 /// Decompress a raw `-lh4-` (4 KiB window) bitstream into `expected_size` bytes,
@@ -435,7 +588,25 @@ pub fn decompress_lh4(
     expected_size: usize,
     max_output: usize,
 ) -> Result<Vec<u8>, Error> {
-    decompress_lh_static(input, expected_size, max_output, NP_LH4, 4096)
+    if expected_size > max_output {
+        return Err(Error::LimitExceeded {
+            limit: "max_output_bytes",
+            actual: expected_size,
+            max: max_output,
+        });
+    }
+    let mut out = Vec::with_capacity(expected_size.min(1024 * 1024));
+    let mut crc = Crc16Hasher::new();
+    let mut ws = Lh5Workspace::new();
+    ws.decompress_lh4_to(
+        input,
+        expected_size,
+        max_output,
+        DecodePolicy::Strict,
+        &mut out,
+        &mut crc,
+    )?;
+    Ok(out)
 }
 
 /// Decompress a raw `-lh5-` (8 KiB window) bitstream into `expected_size` bytes,
@@ -445,12 +616,31 @@ pub fn decompress_lh5(
     expected_size: usize,
     max_output: usize,
 ) -> Result<Vec<u8>, Error> {
-    decompress_lh_static(input, expected_size, max_output, NP_LH5, 8192)
+    if expected_size > max_output {
+        return Err(Error::LimitExceeded {
+            limit: "max_output_bytes",
+            actual: expected_size,
+            max: max_output,
+        });
+    }
+    let mut out = Vec::with_capacity(expected_size.min(1024 * 1024));
+    let mut crc = Crc16Hasher::new();
+    let mut ws = Lh5Workspace::new();
+    ws.decompress_lh5_to(
+        input,
+        expected_size,
+        max_output,
+        DecodePolicy::Strict,
+        &mut out,
+        &mut crc,
+    )?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc16_arc;
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -489,8 +679,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decompresses_synthetic_lh5_with_overlap() {
+    fn build_overlap_lh5_stream() -> Vec<u8> {
         // Decodes "AB" + overlapping match(len=10, dist=2) => "ABABABABABAB" (12 bytes)
         let mut bw = BitWriter::new();
         bw.write_bits(3, 16); // blocksize = 3
@@ -505,11 +694,6 @@ mod tests {
         bw.write_bits(2, 3); // sym 4 (represents C len 2)
 
         // C-tree: n = 264 (syms 0..264)
-        //   0..65  (65 zeros): sym 2 (01) + 9-bit (65 - 20 = 45)
-        //   65 ('A'): sym 4 (11) -> len 2
-        //   66 ('B'): sym 4 (11) -> len 2
-        //   67..263 (196 zeros): sym 2 (01) + 9-bit (196 - 20 = 176)
-        //   263 (match len 10): sym 3 (10) -> len 1
         bw.write_bits(264, CBIT);
         bw.write_bits(0b01, 2);
         bw.write_bits(45, CBIT);
@@ -528,9 +712,120 @@ mod tests {
         bw.write_bits(0b11, 2); // 'B'
         bw.write_bits(0b0, 1); // match len 10, dist 2
 
-        let compressed = bw.finish();
+        bw.finish()
+    }
+
+    #[test]
+    fn decompresses_synthetic_lh5_with_overlap() {
+        let compressed = build_overlap_lh5_stream();
         let out = decompress_lh5(&compressed, 12, 1024).unwrap();
         assert_eq!(out, b"ABABABABABAB");
+    }
+
+    #[test]
+    fn single_symbol_huff_table_allocates_zero_heap() {
+        // Constant-symbol stream: 16 copies of 'Z' (0x5A) using constant C-table and P-table.
+        let mut bw = BitWriter::new();
+        bw.write_bits(16, 16); // blocksize = 16
+        bw.write_bits(0, TBIT);
+        bw.write_bits(0, TBIT); // PT constant
+        bw.write_bits(0, CBIT);
+        bw.write_bits(u32::from(b'Z'), CBIT); // C constant = 'Z'
+        bw.write_bits(0, PBIT);
+        bw.write_bits(0, PBIT); // P constant
+
+        let compressed = bw.finish();
+        let mut ws = Lh5Workspace::new();
+        let mut out = Vec::new();
+        let mut crc = Crc16Hasher::new();
+        let n = ws
+            .decompress_lh5_to(
+                &compressed,
+                16,
+                1024,
+                DecodePolicy::Strict,
+                &mut out,
+                &mut crc,
+            )
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(out, vec![b'Z'; 16]);
+        assert_eq!(crc.finalize(), crc16_arc(&out));
+
+        // Neither table allocated any heap buffers for constant-symbol trees!
+        assert_eq!(ws.c_table.table.capacity(), 0);
+        assert_eq!(ws.c_table.left.capacity(), 0);
+        assert_eq!(ws.c_table.right.capacity(), 0);
+        assert_eq!(ws.c_table.bit_len.capacity(), 0);
+        assert_eq!(ws.pt_table.table.capacity(), 0);
+    }
+
+    #[test]
+    fn multi_block_stream_reuses_huffman_tables_without_reallocating() {
+        let block1 = build_overlap_lh5_stream();
+        let mut ws = Lh5Workspace::new();
+        let mut out = Vec::new();
+        let mut crc = Crc16Hasher::new();
+
+        // Warm up workspace on first stream
+        ws.decompress_lh5_to(&block1, 12, 1024, DecodePolicy::Strict, &mut out, &mut crc)
+            .unwrap();
+
+        let c_ptr = ws.c_table.table.as_ptr();
+        let c_cap = ws.c_table.table.capacity();
+        let pt_ptr = ws.pt_table.table.as_ptr();
+        let pt_cap = ws.pt_table.table.capacity();
+        assert!(c_cap >= 4096);
+        assert!(pt_cap >= 256);
+
+        // Decode again — buffers must be reused in place with identical pointer & capacity
+        out.clear();
+        let mut crc2 = Crc16Hasher::new();
+        ws.decompress_lh5_to(&block1, 12, 1024, DecodePolicy::Strict, &mut out, &mut crc2)
+            .unwrap();
+        assert_eq!(out, b"ABABABABABAB");
+        assert_eq!(crc2.finalize(), crc16_arc(b"ABABABABABAB"));
+        assert_eq!(ws.c_table.table.as_ptr(), c_ptr);
+        assert_eq!(ws.c_table.table.capacity(), c_cap);
+        assert_eq!(ws.pt_table.table.as_ptr(), pt_ptr);
+        assert_eq!(ws.pt_table.table.capacity(), pt_cap);
+    }
+
+    #[test]
+    fn strict_vs_compatible_match_overshoot() {
+        // Stream emits 12 bytes ("AB" + match len 10), but caller declares expected_size = 8.
+        let compressed = build_overlap_lh5_stream();
+        let mut ws = Lh5Workspace::new();
+        let mut out = Vec::new();
+        let mut crc = Crc16Hasher::new();
+
+        let err = ws
+            .decompress_lh5_to(
+                &compressed,
+                8,
+                1024,
+                DecodePolicy::Strict,
+                &mut out,
+                &mut crc,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidStream(_)));
+
+        out.clear();
+        let mut crc_compat = Crc16Hasher::new();
+        let written = ws
+            .decompress_lh5_to(
+                &compressed,
+                8,
+                1024,
+                DecodePolicy::Compatible,
+                &mut out,
+                &mut crc_compat,
+            )
+            .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(out, b"ABABABAB");
+        assert_eq!(crc_compat.finalize(), crc16_arc(b"ABABABAB"));
     }
 
     #[test]
